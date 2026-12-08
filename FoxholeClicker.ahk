@@ -14,6 +14,8 @@ if (!A_Args.Length() || A_Args[1] = "") {
     ExitApp, 2
 }
 StateDir := A_Args[1]
+; Native multi-instance control owns the shortcut; other workers must not also react.
+NativeControl := (A_Args.Length() >= 2 && A_Args[2] = "native")
 FileCreateDir, %StateDir%
 Config := A_ScriptDir "\config.ini"
 Prefs := StateDir "\settings.ini"
@@ -32,7 +34,8 @@ TargetHwnd := 0
 Running := false
 Selecting := false
 ReusePoint := false
-FileRead, LastCommand, %StateFile%
+; Read pending commands after startup too, so Exit during launch is honoured.
+LastCommand := ""
 OnExit, Cleanup
 ; Bind to this game process, independently of selected target and click state.
 ; Holding a handle prevents a restarted game or recycled PID from keeping us alive.
@@ -50,7 +53,7 @@ SetTimer, Heartbeat, 500
 return
 
 ; Limit the built-in shortcut to the game. Native desktop shortcuts can send TOGGLE.
-#If WinActive("ahk_exe " AllowedExe)
+#If !NativeControl && WinActive("ahk_exe " AllowedExe)
 !Backspace::
 ToggleAction()
 ; Avoid key-repeat toggling repeatedly while Backspace is held.
@@ -148,6 +151,11 @@ else if (verb = "SELECT") {
 } else if (verb = "STOP" || verb = "PAUSE") {
     CancelSelection()
     PauseClicking("Stopped. Target retained.")
+} else if (verb = "CANCEL") {
+    if (Selecting) {
+        CancelSelection()
+        SetStatus("Selection cancelled. Previous target retained.")
+    }
 } else if (verb = "EXIT") {
     ExitApp
 }

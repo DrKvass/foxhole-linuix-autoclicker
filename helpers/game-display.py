@@ -1,56 +1,71 @@
 #!/usr/bin/env python3
-"""Launch on the display of Foxhole's existing Wine session, if available."""
+"""Launch against an explicitly selected live game's Steam and X11 session."""
 import os
 from pathlib import Path
 import sys
+from game_process import find_games, process_environment
 
 
-def find_game_display(proc_root=Path('/proc')):
+def game_environment(game, proc_root=Path('/proc')):
+    source = game['env']
+    result = {}
+    for key in ('HOME', 'DISPLAY', 'STEAM_COMPAT_CLIENT_INSTALL_PATH'):
+        if source.get(key):
+            result[key] = source[key]
+    steam = source.get('STEAM_COMPAT_CLIENT_INSTALL_PATH')
+    if not steam or not Path(steam).is_dir():
+        raise RuntimeError('Cannot locate the selected game’s Steam installation.')
+    result['STEAM_DIR'] = steam
+    result['STEAM_COMPAT_DATA_PATH'] = str(Path(game['prefix']).parent)
+    result['WINEPREFIX'] = game['prefix']
+    # Authentication must come from the server for this exact prefix. An
+    # unrelated Gamescope server may use the same container-side filename.
     for proc in proc_root.iterdir():
         if not proc.name.isdigit():
             continue
         try:
-            if proc.stat().st_uid != os.getuid():
+            if proc.stat().st_uid != os.getuid() or (proc / 'comm').read_text().strip() not in ('wineserver', 'wineserver64'):
                 continue
-            if (proc / 'comm').read_text().strip() not in ('wineserver', 'wineserver64'):
+            env = process_environment(proc)
+            if os.path.realpath(env.get('WINEPREFIX', '')) != game['prefix']:
                 continue
-            entries = (proc / 'environ').read_bytes().split(b'\0')
-            env = dict(os.fsdecode(s).split('=', 1) for s in entries if b'=' in s)
-            prefix = env.get('WINEPREFIX', '').rstrip('/')
-            if not (prefix.endswith('/steamapps/compatdata/505460/pfx') or env.get('SteamAppId') == '505460'):
-                continue
-            display = env.get('DISPLAY')
-            if not display:
-                continue
-            result = {'DISPLAY': display}
+            if not env.get('DISPLAY'):
+                raise RuntimeError('The selected game has no X11 display.')
+            result['DISPLAY'] = env['DISPLAY']
+            for key in ('WINEESYNC', 'WINEFSYNC'):
+                if key in env:
+                    result[key] = env[key]
             auth = env.get('XAUTHORITY')
-            if auth and auth.startswith('/'):
-                # Steam's container has a different filesystem view.
-                candidates = [proc / 'root' / auth.lstrip('/'), Path(auth)]
-                for candidate in candidates:
+            if auth:
+                for candidate in (proc / 'root' / auth.lstrip('/'), Path(auth)):
                     if candidate.is_file() and os.access(candidate, os.R_OK):
                         result['XAUTHORITY'] = str(candidate)
                         break
                 else:
-                    raise RuntimeError('Cannot read the game display authentication file; restart Foxhole and retry.')
+                    raise RuntimeError('Cannot read the selected game’s display authentication. Restart it and retry.')
             return result
         except (FileNotFoundError, ProcessLookupError, PermissionError):
             continue
-    return {}
+    raise RuntimeError('The selected game’s Wine server has closed. Refresh the instance list.')
 
 
 def main():
-    if len(sys.argv) < 2:
-        raise SystemExit('Usage: game-display.py COMMAND [ARG ...]')
+    if len(sys.argv) < 5:
+        sys.exit('Usage: game-display.py GAME_PID START_TIME COMMAND [ARG ...]')
+    game = next((g for g in find_games() if str(g['pid']) == sys.argv[1] and g['start'] == sys.argv[2]), None)
+    if game is None:
+        sys.exit('The selected Foxhole instance has closed. Refresh the instance list.')
     env = os.environ.copy()
+    # Do not inherit overrides belonging to some other Steam session.
+    for key in ('PROTON_VERSION', 'WINEPREFIX', 'XAUTHORITY', 'STEAM_DIR', 'STEAM_COMPAT_DATA_PATH', 'WINEESYNC', 'WINEFSYNC'):
+        env.pop(key, None)
     try:
-        overrides = find_game_display()
+        env.update(game_environment(game))
     except RuntimeError as exc:
-        raise SystemExit(str(exc))
-    if overrides:
-        env.update(overrides)
-        print('Using Foxhole display ' + overrides['DISPLAY'], flush=True)
-    os.execvpe(sys.argv[1], sys.argv[1:], env)
+        sys.exit(str(exc))
+    print(f'Using {game["label"]}; prefix {game["prefix"]}', flush=True)
+    os.execvpe(sys.argv[3], sys.argv[3:], env)
+
 
 if __name__ == '__main__':
     main()

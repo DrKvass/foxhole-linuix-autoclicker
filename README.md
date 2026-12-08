@@ -2,7 +2,7 @@
 
 A small background clicker for Foxhole on Linux. Pick a point, set a rate, and
 keep using your mouse elsewhere. Supports left click and Shift + left click.
-It exits when the game closes.
+Each game in a separate Proton prefix can have its own target, input mode, and click rate.
 
 ### Flatpak/sandboxed Steam setups are NOT supported!
 
@@ -34,10 +34,18 @@ after moving the folder. Keep the whole folder together.
 
 ## Use
 
-**Alt+Backspace** selects a target if none is set, starts if paused, and pauses
-if running. Selection shows a prompt beside the cursor: click the point within
-15 seconds. That click reaches the game. Selecting a point doesn't start clicking.
-The buttons do the same jobs; **Stop** retains the target and **Exit** closes everything.
+Choose an **Instance**, press **Set Target**, and click the desired point in that
+game within 15 seconds. The selection click reaches the game. Press **Start / Pause**
+to start clicking. Press **Stop** to pause and keep the target.
+
+To run a second instance, select its entry and repeat. Switching the dropdown
+leaves the first instance running. Use **Refresh** after starting another game.
+Hover over an entry to see its Proton prefix.
+
+**Alt+Backspace** controls the instance selected in the dropdown, even when
+another window has focus. It selects a target if none is set, starts if paused,
+and pauses if running. **Stop All** pauses every connected instance. **Exit**
+closes all workers.
 
 - **Input:** left click or Shift + left click.
 - **Clicks per second:** switches units. 20 ms = 50 clicks/s. The minimum is 1 ms,
@@ -48,8 +56,7 @@ The buttons do the same jobs; **Stop** retains the target and **Exit** closes ev
 
 On **KDE**, the desktop-wide hotkey is automatic if `dbus-python` is installed.
 On **other desktops**, bind Alt+Backspace to `bash "/full/path/to/foxhole-clicker/helpers/toggle.sh"`
-in keyboard settings. The in-game fallback and controller buttons also remain
-available. Desktop hotkeys require the controller to be open.
+in keyboard settings. The controller buttons also remain available. Desktop hotkeys require the controller to be open.
 
 ## Notes
 
@@ -59,7 +66,8 @@ game.
 Pure Wayland without Xwayland isn't supported.
 
 Settings and logs live in `~/.local/share/foxhole-clicker/`. If startup fails,
-check `controller.log` and `launch.log`. Reselect after changing the game's layout
+check `controller.log` and the selected instance’s `sessions/<id>/launch.log`.
+Each instance stores its own settings beside its log. Reselect after changing the game's layout
 or resolution. Keep the game restored, not minimized.
 
 For an unresponsive clicker, run `python3 ./helpers/emergency-kill.py --terminate`

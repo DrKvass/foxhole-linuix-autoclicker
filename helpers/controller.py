@@ -6,35 +6,22 @@ import os
 from pathlib import Path
 import subprocess
 import sys
-import tempfile
 import time
-import uuid
 from PySide6.QtCore import QTimer, Qt, QPoint, QSignalBlocker
 from PySide6.QtGui import QCursor, QShortcut, QKeySequence
 from PySide6.QtWidgets import (QApplication, QWidget, QVBoxLayout, QHBoxLayout,
                               QLabel, QDoubleSpinBox, QCheckBox, QPushButton, QComboBox, QMessageBox)
 
-from game_process import find_game
+from game_process import find_games
+from commands import write_command
 
 PACKAGE = Path(__file__).resolve().parent.parent
 STATE = Path.home() / '.local/share/foxhole-clicker'
 
 
-def send_command(verb, interval=500, remember=False, reuse=False, shift=False, cps=False):
-    STATE.mkdir(parents=True, exist_ok=True)
-    fd, name = tempfile.mkstemp(prefix='.command.', dir=STATE)
+def read_preferences(state):
     try:
-        with os.fdopen(fd, 'w') as stream:
-            stream.write(f'{verb}\n{uuid.uuid4()}\n{interval}\n{int(remember)}\n{int(reuse)}\n{int(shift)}\n{int(cps)}\n')
-        os.replace(name, STATE / 'state')
-    finally:
-        if os.path.exists(name):
-            os.unlink(name)
-
-
-def read_preferences():
-    try:
-        data = (STATE / 'settings.ini').read_bytes()
+        data = (state / 'settings.ini').read_bytes()
         text = data.decode('utf-16' if data.startswith((b'\xff\xfe', b'\xfe\xff')) else 'utf-8-sig')
         cfg = configparser.ConfigParser(); cfg.read_string(text)
         return max(1, min(60000, cfg.getint('Settings', 'Interval', fallback=500))), cfg.getboolean('Settings', 'Remember', fallback=False), cfg.getboolean('Settings', 'ShiftClick', fallback=False), cfg.getboolean('Settings', 'DisplayCPS', fallback=False)
@@ -43,18 +30,27 @@ def read_preferences():
 
 
 class Controller(QWidget):
-    def __init__(self):
+    def __init__(self, games):
         super().__init__()
         self.setWindowTitle('Foxhole Clicker')
         self.resize(470, 280)
         self.running = False
-        self.started = time.time()
+        self.sessions = {}
+        self.session = None
+        self.last_game_check = time.monotonic()
         self.connected = False
         layout = QVBoxLayout(self)
         layout.addWidget(QLabel('Foxhole background clicker'))
+        row = QHBoxLayout(); row.addWidget(QLabel('Instance:'))
+        self.instances = QComboBox(); row.addWidget(self.instances, 1)
+        refresh = QPushButton('Refresh'); refresh.clicked.connect(self.refresh_instances)
+        row.addWidget(refresh); layout.addLayout(row)
+        self.overview = QLabel(); self.overview.setWordWrap(True); layout.addWidget(self.overview)
+        note = QLabel('Each instance keeps its own target and rate. Switching here leaves other instances running.')
+        note.setWordWrap(True); layout.addWidget(note)
         row = QHBoxLayout(); row.addWidget(QLabel('Click rate:'))
         self.interval = QDoubleSpinBox(); self.interval.setKeyboardTracking(False)
-        interval, remember, shift, cps = read_preferences()
+        interval, remember, shift, cps = read_preferences(STATE)
         self.interval_ms = interval
         self.cps_mode = QCheckBox('Clicks per second'); self.cps_mode.setChecked(cps)
         self.render_rate()
@@ -73,12 +69,13 @@ class Controller(QWidget):
         self.select = QPushButton('Set Target'); self.select.clicked.connect(lambda: self.command('SELECT'))
         self.toggle = QPushButton('Start / Pause'); self.toggle.clicked.connect(lambda: self.command('PAUSE' if self.running else 'RUN'))
         self.stop = QPushButton('Stop'); self.stop.clicked.connect(lambda: self.command('STOP'))
+        self.stop_all = QPushButton('Stop All'); self.stop_all.clicked.connect(lambda: self.command_all('STOP'))
         leave = QPushButton('Exit'); leave.clicked.connect(self.close)
-        for button in (self.select, self.toggle, self.stop, leave): row.addWidget(button)
+        for button in (self.select, self.toggle, self.stop, self.stop_all, leave): row.addWidget(button)
         layout.addLayout(row)
         self.status = QLabel('Starting the invisible Proton worker…'); self.status.setWordWrap(True)
         layout.addWidget(self.status)
-        hint = QLabel('Alt+Backspace: select target → start → pause.\nThe selection click also reaches the game; Esc cancels selection.')
+        hint = QLabel('Alt+Backspace controls the selected instance: select → start → pause.\nThe selection click also reaches the game; Esc cancels selection.')
         hint.setWordWrap(True); layout.addWidget(hint)
         self.shortcut_status = QLabel('Alt+Backspace: checking KDE shortcut…')
         self.shortcut_status.setWordWrap(True); layout.addWidget(self.shortcut_status)
@@ -102,7 +99,7 @@ class Controller(QWidget):
             self.global_hotkey.activated.connect(self.shortcut_action)
             self.global_hotkey.register()
             self.hotkey.setEnabled(False)
-            self.shortcut_status.setText('Alt+Backspace is active across the desktop.')
+            self.shortcut_status.setText('Alt+Backspace controls the selected instance across the desktop.')
         except Exception as exc:
             if self.global_hotkey:
                 self.global_hotkey.close()
@@ -115,7 +112,89 @@ class Controller(QWidget):
         self.remember.toggled.connect(self.save_preferences)
         self.reuse.toggled.connect(self.save_preferences)
         self.input_mode.currentIndexChanged.connect(self.save_preferences)
-        self.launcher = subprocess.Popen(['bash', str(PACKAGE / 'helpers/launch-worker.sh')], stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT)
+        self.instances.currentIndexChanged.connect(self.switch_session)
+        self.refresh_instances(games=games)
+
+    def refresh_instances(self, checked=False, games=None):
+        games = find_games() if games is None else games
+        selected = self.session['id'] if self.session else None
+        blocker = QSignalBlocker(self.instances)
+        self.instances.clear()
+        for game in games:
+            key = game['id']
+            session = self.sessions.get(key)
+            if session is None or session['start'] != game['start']:
+                session = dict(game, state=STATE / 'sessions' / key, started=0, reuse=False,
+                               launcher=None, values={}, ended=False)
+                session['state'].mkdir(parents=True, exist_ok=True)
+                # Keep the pre-upgrade preferences for the first session only.
+                prefs = session['state'] / 'settings.ini'
+                if not self.sessions and not prefs.exists() and (STATE / 'settings.ini').exists():
+                    prefs.write_bytes((STATE / 'settings.ini').read_bytes())
+                self.sessions[key] = session
+            self.instances.addItem(game['label'], key)
+            self.instances.setItemData(self.instances.count() - 1, game['prefix'], Qt.ToolTipRole)
+        index = self.instances.findData(selected) if selected else 0
+        self.instances.setCurrentIndex(max(0, index))
+        del blocker
+        if self.instances.count():
+            self.switch_session(self.instances.currentIndex())
+        else:
+            self.close()
+
+    def switch_session(self, index):
+        if index < 0:
+            return
+        if self.session:
+            self.session['reuse'] = self.reuse.isChecked()
+            write_command(self.session['state'], 'CANCEL')
+        self.show_prompt(False)
+        self.session = self.sessions[self.instances.itemData(index)]
+        self.cursor_prompt.setText('Click a point in ' + self.session['label'] + ' • Esc cancels')
+        self.cursor_prompt.adjustSize()
+        self.running = False
+        self.set_connected(False)
+        widgets = (self.interval, self.cps_mode, self.remember, self.reuse, self.input_mode)
+        blockers = [QSignalBlocker(w) for w in widgets]
+        interval, remember, shift, cps = read_preferences(self.session['state'])
+        self.interval_ms = interval
+        self.cps_mode.setChecked(cps); self.render_rate()
+        self.remember.setChecked(remember); self.reuse.setChecked(self.session['reuse'])
+        self.input_mode.setCurrentIndex(int(shift))
+        del blockers
+        marker = STATE / '.active-session.tmp'
+        marker.write_text(self.session['id'] + '\n')
+        os.replace(marker, STATE / 'active-session')
+        self.status.setText('Connecting to ' + self.session['label'] + '…')
+        self.launch_session(self.session)
+        self.poll()
+
+    def launch_session(self, session):
+        launcher = session['launcher']
+        if session['started'] and (launcher is None or launcher.poll() is None):
+            return
+        if session['ended']:
+            return
+        session['started'] = time.time()
+        write_command(session['state'], 'STOP')
+        # Reuse a surviving worker after a controller crash, but always pause it.
+        status = session['state'] / 'worker-status'
+        try:
+            if time.time() - status.stat().st_mtime < 2 and 'exited=0' in status.read_text():
+                session['started'] = status.stat().st_mtime
+                return
+        except OSError:
+            pass
+        with (session['state'] / 'launch.log').open('w') as log:
+            session['launcher'] = subprocess.Popen(
+                ['bash', str(PACKAGE / 'helpers/launch-worker.sh'), str(session['pid']),
+                 session['start'], str(session['state'])], stdout=log, stderr=subprocess.STDOUT,
+                stdin=subprocess.DEVNULL, start_new_session=True)
+
+    def command_all(self, verb):
+        for session in self.sessions.values():
+            if session['started']:
+                write_command(session['state'], verb)
 
     def render_rate(self):
         blocker = QSignalBlocker(self.interval)
@@ -169,7 +248,9 @@ class Controller(QWidget):
 
     def command(self, verb):
         try:
-            send_command(verb, self.interval_ms, self.remember.isChecked(), self.reuse.isChecked(), self.input_mode.currentIndex() == 1, self.cps_mode.isChecked())
+            if self.session is None:
+                return
+            write_command(self.session['state'], verb, (self.interval_ms, self.remember.isChecked(), self.reuse.isChecked(), self.input_mode.currentIndex() == 1, self.cps_mode.isChecked()))
             if verb == 'SELECT':
                 self.status.setText('Switch to Foxhole now and click the target point.')
             elif verb == 'RUN':
@@ -184,34 +265,53 @@ class Controller(QWidget):
             self.command('CONFIG')
 
     def poll(self):
-        path = STATE / 'worker-status'
-        try:
-            stamp = path.stat().st_mtime
-            values = dict(line.split('=', 1) for line in path.read_text().splitlines() if '=' in line)
-            fresh = stamp >= self.started and time.time() - stamp < 3
-            exited = values.get('exited') == '1' or values.get('message') == 'Worker exited.'
-            self.set_connected(fresh and not exited)
-            if fresh:
-                self.running = values.get('running') == '1'
-                self.show_prompt(values.get('selecting') == '1' and not exited)
-                self.status.setText(values.get('message', 'Worker ready.'))
-                if exited:
-                    self.timer.stop()
-                    self.close()
-            else:
-                self.show_waiting()
-        except (OSError, ValueError):
-            self.set_connected(False); self.show_waiting()
-
-    def show_waiting(self):
-        if time.time() - self.started > 15:
-            self.status.setText('Worker unavailable. See ~/.local/share/foxhole-clicker/launch.log. Close and relaunch to retry.')
+        overview = []
+        for session in self.sessions.values():
+            if not session['started']:
+                continue
+            fresh = False
+            values = {}
+            try:
+                path = session['state'] / 'worker-status'
+                stamp = path.stat().st_mtime
+                values = dict(line.split('=', 1) for line in path.read_text().splitlines() if '=' in line)
+                fresh = stamp >= session['started'] and time.time() - stamp < 3
+                if stamp >= session['started'] and values.get('exited') == '1':
+                    session['ended'] = True
+            except (OSError, ValueError):
+                pass
+            session['values'] = values if fresh else {}
+            status = ('closed' if session['ended'] else 'connecting' if not fresh else
+                      'selecting' if values.get('selecting') == '1' else
+                      'clicking' if values.get('running') == '1' else 'paused')
+            overview.append(session['label'] + ': ' + status)
+            if session is self.session:
+                self.set_connected(fresh and not session['ended'])
+                self.running = fresh and values.get('running') == '1'
+                self.show_prompt(self.connected and values.get('selecting') == '1')
+                if self.connected:
+                    self.status.setText(values.get('message', 'Worker ready.'))
+                elif session['ended']:
+                    self.status.setText('This game has closed. Choose another instance or Refresh after restarting it.')
+                elif time.time() - session['started'] > 15:
+                    self.status.setText('Worker unavailable. Refresh to retry. Log: ' + str(session['state'] / 'launch.log'))
+        self.overview.setText('\n'.join(overview))
+        launched = [s for s in self.sessions.values() if s['started']]
+        if launched and all(s['ended'] for s in launched) and any(
+                s['values'].get('message') == 'Worker exited.' for s in launched):
+            self.close()
+            return
+        if time.monotonic() - self.last_game_check > 2:
+            self.last_game_check = time.monotonic()
+            if not find_games():
+                self.close()
 
     def closeEvent(self, event):
+        self.timer.stop()
         self.show_prompt(False)
         if self.global_hotkey:
             self.global_hotkey.close()
-        self.command('EXIT')
+        self.command_all('EXIT')
         event.accept()
 
 
@@ -225,10 +325,11 @@ def main():
         return
     app = QApplication(sys.argv)
     app.setApplicationName('Foxhole Clicker')
-    if find_game() is None:
+    games = find_games()
+    if not games:
         QMessageBox.information(None, 'Foxhole Clicker', 'Start Foxhole through Steam first, then open the clicker.')
         return
-    controller = Controller(); controller.show()
+    controller = Controller(games); controller.show()
     sys.exit(app.exec())
 
 if __name__ == '__main__':
