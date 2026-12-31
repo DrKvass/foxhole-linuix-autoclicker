@@ -5,7 +5,10 @@ Background left-click, Shift+left-click or Alt+left-click for Foxhole on Linux.
 ## Setup
 
 Use native Steam, Proton, Protontricks, Python 3.10+, and X11 or Xwayland.
-Run `bash ./setup.sh` once. Start Foxhole, then run `bash ./launch.sh`.
+
+Run `bash ./setup.sh` once. 
+Start Foxhole, then run `bash ./launch.sh`.
+Run `install-shortcut.sh` to get a start menu shortcut.
 
 ## Multiboxing
 
