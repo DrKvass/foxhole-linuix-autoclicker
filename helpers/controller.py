@@ -10,13 +10,15 @@ import time
 from PySide6.QtCore import QTimer, Qt, QPoint, QSignalBlocker
 from PySide6.QtGui import QCursor, QShortcut, QKeySequence
 from PySide6.QtWidgets import (QApplication, QWidget, QVBoxLayout, QHBoxLayout,
-                              QLabel, QDoubleSpinBox, QCheckBox, QPushButton, QComboBox, QMessageBox)
+                              QLabel, QDoubleSpinBox, QCheckBox, QPushButton, QComboBox, QMessageBox,
+                              QTableWidget, QTableWidgetItem, QHeaderView, QAbstractItemView)
 
 from game_process import find_games
 from commands import write_command
 
 PACKAGE = Path(__file__).resolve().parent.parent
 STATE = Path.home() / '.local/share/foxhole-clicker'
+INPUT_MODES = ['Left click', 'Shift + left click', 'Alt + left click']
 
 
 def read_preferences(state):
@@ -24,16 +26,20 @@ def read_preferences(state):
         data = (state / 'settings.ini').read_bytes()
         text = data.decode('utf-16' if data.startswith((b'\xff\xfe', b'\xfe\xff')) else 'utf-8-sig')
         cfg = configparser.ConfigParser(); cfg.read_string(text)
-        return max(1, min(60000, cfg.getint('Settings', 'Interval', fallback=500))), cfg.getboolean('Settings', 'Remember', fallback=False), cfg.getboolean('Settings', 'ShiftClick', fallback=False), cfg.getboolean('Settings', 'DisplayCPS', fallback=False)
+        return (max(1, min(60000, cfg.getint('Settings', 'Interval', fallback=500))),
+                cfg.getboolean('Settings', 'Remember', fallback=False),
+                cfg.getboolean('Settings', 'ShiftClick', fallback=False),
+                cfg.getboolean('Settings', 'DisplayCPS', fallback=False),
+                cfg.getboolean('Settings', 'AltClick', fallback=False))
     except (OSError, UnicodeError, ValueError, configparser.Error):
-        return 500, False, False, False
+        return 500, False, False, False, False
 
 
 class Controller(QWidget):
     def __init__(self, games):
         super().__init__()
         self.setWindowTitle('Foxhole Clicker')
-        self.resize(470, 280)
+        self.resize(650, 540)
         self.running = False
         self.sessions = {}
         self.session = None
@@ -41,16 +47,26 @@ class Controller(QWidget):
         self.connected = False
         layout = QVBoxLayout(self)
         layout.addWidget(QLabel('Foxhole background clicker'))
-        row = QHBoxLayout(); row.addWidget(QLabel('Instance:'))
+        row = QHBoxLayout(); row.addWidget(QLabel('Account:'))
         self.instances = QComboBox(); row.addWidget(self.instances, 1)
         refresh = QPushButton('Refresh'); refresh.clicked.connect(self.refresh_instances)
         row.addWidget(refresh); layout.addLayout(row)
+        self.accounts = QTableWidget(0, 5)
+        self.accounts.setHorizontalHeaderLabels(['Account', 'Status', 'Target', 'Rate', 'Input'])
+        self.accounts.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.accounts.setSelectionMode(QAbstractItemView.SingleSelection)
+        self.accounts.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.accounts.verticalHeader().hide()
+        self.accounts.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
+        self.accounts.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
+        self.accounts.setMinimumHeight(130)
+        layout.addWidget(self.accounts)
         self.overview = QLabel(); self.overview.setWordWrap(True); layout.addWidget(self.overview)
-        note = QLabel('Each instance keeps its own target and rate. Switching here leaves other instances running.')
+        note = QLabel('Select an account to set its target, rate and input. Start All runs configured accounts together.')
         note.setWordWrap(True); layout.addWidget(note)
         row = QHBoxLayout(); row.addWidget(QLabel('Click rate:'))
         self.interval = QDoubleSpinBox(); self.interval.setKeyboardTracking(False)
-        interval, remember, shift, cps = read_preferences(STATE)
+        interval, remember, shift, cps, alt = read_preferences(STATE)
         self.interval_ms = interval
         self.cps_mode = QCheckBox('Clicks per second'); self.cps_mode.setChecked(cps)
         self.render_rate()
@@ -58,8 +74,8 @@ class Controller(QWidget):
         rate_note = QLabel('Requested rate; actual speed depends on Proton and the game.')
         rate_note.setWordWrap(True); layout.addWidget(rate_note)
         row = QHBoxLayout(); row.addWidget(QLabel('Input:'))
-        self.input_mode = QComboBox(); self.input_mode.addItems(['Left click', 'Shift + left click'])
-        self.input_mode.setCurrentIndex(int(shift)); row.addWidget(self.input_mode); layout.addLayout(row)
+        self.input_mode = QComboBox(); self.input_mode.addItems(INPUT_MODES)
+        self.input_mode.setCurrentIndex(2 if alt else int(shift)); row.addWidget(self.input_mode); layout.addLayout(row)
         self.remember = QCheckBox('Remember last point'); self.remember.setChecked(remember)
         self.reuse = QCheckBox('Use saved coordinates on next target selection')
         self.remember.setToolTip('Save the selected coordinates between launches. Turning this off deletes the saved point.')
@@ -69,13 +85,18 @@ class Controller(QWidget):
         self.select = QPushButton('Set Target'); self.select.clicked.connect(lambda: self.command('SELECT'))
         self.toggle = QPushButton('Start / Pause'); self.toggle.clicked.connect(lambda: self.command('PAUSE' if self.running else 'RUN'))
         self.stop = QPushButton('Stop'); self.stop.clicked.connect(lambda: self.command('STOP'))
-        self.stop_all = QPushButton('Stop All'); self.stop_all.clicked.connect(lambda: self.command_all('STOP'))
         leave = QPushButton('Exit'); leave.clicked.connect(self.close)
-        for button in (self.select, self.toggle, self.stop, self.stop_all, leave): row.addWidget(button)
+        for button in (self.select, self.toggle, self.stop, leave): row.addWidget(button)
         layout.addLayout(row)
+        row = QHBoxLayout()
+        self.start_all = QPushButton('Start All'); self.start_all.clicked.connect(self.start_all_accounts)
+        self.start_all.setToolTip('Start every connected account with a selected target, using its own rate and input.')
+        self.stop_all = QPushButton('Pause All'); self.stop_all.clicked.connect(lambda: self.command_all('STOP'))
+        row.addWidget(self.start_all); row.addWidget(self.stop_all); layout.addLayout(row)
+        self.batch_status = QLabel(); self.batch_status.setWordWrap(True); layout.addWidget(self.batch_status)
         self.status = QLabel('Starting the invisible Proton worker…'); self.status.setWordWrap(True)
         layout.addWidget(self.status)
-        hint = QLabel('Alt+Backspace controls the selected instance: select → start → pause.\nThe selection click also reaches the game; Esc cancels selection.')
+        hint = QLabel('Shift+Backspace starts / pauses only the focused Foxhole account.\nAlt+Backspace controls the selected account: select → start → pause.\nThe selection click also reaches the game; Esc cancels selection.')
         hint.setWordWrap(True); layout.addWidget(hint)
         self.shortcut_status = QLabel('Alt+Backspace: checking KDE shortcut…')
         self.shortcut_status.setWordWrap(True); layout.addWidget(self.shortcut_status)
@@ -113,9 +134,11 @@ class Controller(QWidget):
         self.reuse.toggled.connect(self.save_preferences)
         self.input_mode.currentIndexChanged.connect(self.save_preferences)
         self.instances.currentIndexChanged.connect(self.switch_session)
+        self.accounts.currentCellChanged.connect(self.account_selected)
         self.refresh_instances(games=games)
 
     def refresh_instances(self, checked=False, games=None):
+        retry = games is None
         games = find_games() if games is None else games
         selected = self.session['id'] if self.session else None
         blocker = QSignalBlocker(self.instances)
@@ -132,8 +155,22 @@ class Controller(QWidget):
                 if not self.sessions and not prefs.exists() and (STATE / 'settings.ini').exists():
                     prefs.write_bytes((STATE / 'settings.ini').read_bytes())
                 self.sessions[key] = session
+                session['preferences'] = read_preferences(session['state'])
+            elif retry and (session['ended'] or (session['launcher'] is not None
+                                                 and session['launcher'].poll() is not None)):
+                # The worker may fail while Foxhole stays alive. A manual
+                # Refresh must allow another launch for that same game PID.
+                session.update(started=0, launcher=None, values={}, ended=False)
             self.instances.addItem(game['label'], key)
             self.instances.setItemData(self.instances.count() - 1, game['prefix'], Qt.ToolTipRole)
+            self.launch_session(session)
+        table_blocker = QSignalBlocker(self.accounts)
+        self.accounts.setRowCount(len(games))
+        for row, game in enumerate(games):
+            for col in range(self.accounts.columnCount()):
+                self.accounts.setItem(row, col, QTableWidgetItem(game['label'] if col == 0 else ''))
+            self.accounts.item(row, 0).setToolTip(game['prefix'])
+        del table_blocker
         index = self.instances.findData(selected) if selected else 0
         self.instances.setCurrentIndex(max(0, index))
         del blocker
@@ -146,8 +183,8 @@ class Controller(QWidget):
         if index < 0:
             return
         if self.session:
-            self.session['reuse'] = self.reuse.isChecked()
-            write_command(self.session['state'], 'CANCEL')
+            self.remember_controls()
+            write_command(self.session['state'], 'CANCEL', self.wire_preferences(self.session))
         self.show_prompt(False)
         self.session = self.sessions[self.instances.itemData(index)]
         self.cursor_prompt.setText('Click a point in ' + self.session['label'] + ' • Esc cancels')
@@ -156,18 +193,36 @@ class Controller(QWidget):
         self.set_connected(False)
         widgets = (self.interval, self.cps_mode, self.remember, self.reuse, self.input_mode)
         blockers = [QSignalBlocker(w) for w in widgets]
-        interval, remember, shift, cps = read_preferences(self.session['state'])
+        interval, remember, shift, cps, alt = self.session['preferences']
         self.interval_ms = interval
         self.cps_mode.setChecked(cps); self.render_rate()
         self.remember.setChecked(remember); self.reuse.setChecked(self.session['reuse'])
-        self.input_mode.setCurrentIndex(int(shift))
+        self.input_mode.setCurrentIndex(2 if alt else int(shift))
         del blockers
+        table_blocker = QSignalBlocker(self.accounts)
+        self.accounts.selectRow(index)
+        del table_blocker
         marker = STATE / '.active-session.tmp'
         marker.write_text(self.session['id'] + '\n')
         os.replace(marker, STATE / 'active-session')
         self.status.setText('Connecting to ' + self.session['label'] + '…')
-        self.launch_session(self.session)
         self.poll()
+
+    def account_selected(self, row, column, previous_row, previous_column):
+        if row >= 0:
+            self.instances.setCurrentIndex(row)
+
+    def remember_controls(self):
+        if self.session is not None:
+            mode = self.input_mode.currentIndex()
+            self.session['preferences'] = (self.interval_ms, self.remember.isChecked(), mode == 1,
+                                           self.cps_mode.isChecked(), mode == 2)
+            self.session['reuse'] = self.reuse.isChecked()
+
+    @staticmethod
+    def wire_preferences(session):
+        interval, remember, shift, cps, alt = session['preferences']
+        return interval, remember, session['reuse'], shift, cps, alt
 
     def launch_session(self, session):
         launcher = session['launcher']
@@ -195,6 +250,27 @@ class Controller(QWidget):
         for session in self.sessions.values():
             if session['started']:
                 write_command(session['state'], verb)
+        if verb == 'STOP':
+            self.batch_status.setText('Paused all accounts. Targets retained.')
+
+    def start_all_accounts(self):
+        self.remember_controls()
+        self.poll()
+        started = 0
+        skipped = 0
+        for index in range(self.instances.count()):
+            session = self.sessions[self.instances.itemData(index)]
+            values = session['values']
+            if (session['ended'] or values.get('exited') != '0' or values.get('target') != '1'
+                    or values.get('selecting') == '1'):
+                skipped += 1
+                continue
+            write_command(session['state'], 'RUN', self.wire_preferences(session))
+            started += 1
+        message = f'Start requested for {started} account(s), each with its own rate and input.'
+        if skipped:
+            message += f' Skipped {skipped}: connect and set a target first.'
+        self.batch_status.setText(message)
 
     def render_rate(self):
         blocker = QSignalBlocker(self.interval)
@@ -250,7 +326,8 @@ class Controller(QWidget):
         try:
             if self.session is None:
                 return
-            write_command(self.session['state'], verb, (self.interval_ms, self.remember.isChecked(), self.reuse.isChecked(), self.input_mode.currentIndex() == 1, self.cps_mode.isChecked()))
+            self.remember_controls()
+            write_command(self.session['state'], verb, self.wire_preferences(self.session))
             if verb == 'SELECT':
                 self.status.setText('Switch to Foxhole now and click the target point.')
             elif verb == 'RUN':
@@ -261,11 +338,12 @@ class Controller(QWidget):
             self.status.setText(f'Cannot write command: {exc}')
 
     def save_preferences(self):
+        self.remember_controls()
         if self.connected:
             self.command('CONFIG')
 
     def poll(self):
-        overview = []
+        connected_count = clicking_count = ready_count = 0
         for session in self.sessions.values():
             if not session['started']:
                 continue
@@ -281,10 +359,24 @@ class Controller(QWidget):
             except (OSError, ValueError):
                 pass
             session['values'] = values if fresh else {}
-            status = ('closed' if session['ended'] else 'connecting' if not fresh else
+            connected = fresh and not session['ended']
+            status = ('worker exited' if session['ended'] else 'connecting' if not fresh else
                       'selecting' if values.get('selecting') == '1' else
-                      'clicking' if values.get('running') == '1' else 'paused')
-            overview.append(session['label'] + ': ' + status)
+                      'clicking' if values.get('running') == '1' else
+                      'ready' if values.get('target') == '1' else 'needs target')
+            row = self.instances.findData(session['id'])
+            if row >= 0:
+                connected_count += int(connected)
+                clicking_count += int(connected and values.get('running') == '1')
+                ready_count += int(connected and values.get('target') == '1' and values.get('selecting') != '1')
+                interval, _, shift, cps, alt = session['preferences']
+                texts = (status,
+                         f'{values.get("x", "?")}, {values.get("y", "?")}' if connected and values.get('target') == '1' else 'Set Target',
+                         f'{1000 / interval:g} clicks/s' if cps else f'{interval} ms',
+                         INPUT_MODES[2 if alt else int(shift)])
+                for column, text in enumerate(texts, 1):
+                    self.accounts.item(row, column).setText(text)
+                    self.accounts.item(row, column).setToolTip(values.get('message', ''))
             if session is self.session:
                 self.set_connected(fresh and not session['ended'])
                 self.running = fresh and values.get('running') == '1'
@@ -292,15 +384,13 @@ class Controller(QWidget):
                 if self.connected:
                     self.status.setText(values.get('message', 'Worker ready.'))
                 elif session['ended']:
-                    self.status.setText('This game has closed. Choose another instance or Refresh after restarting it.')
+                    self.status.setText('Clicker worker exited. Press Refresh to reconnect. Log: ' + str(session['state'] / 'launch.log'))
+                elif session['launcher'] is not None and session['launcher'].poll() is not None:
+                    self.status.setText('Worker launch failed. Press Refresh to retry. Log: ' + str(session['state'] / 'launch.log'))
                 elif time.time() - session['started'] > 15:
                     self.status.setText('Worker unavailable. Refresh to retry. Log: ' + str(session['state'] / 'launch.log'))
-        self.overview.setText('\n'.join(overview))
-        launched = [s for s in self.sessions.values() if s['started']]
-        if launched and all(s['ended'] for s in launched) and any(
-                s['values'].get('message') == 'Worker exited.' for s in launched):
-            self.close()
-            return
+        self.overview.setText(f'{self.instances.count()} accounts · {connected_count} connected · {clicking_count} clicking')
+        self.start_all.setEnabled(ready_count > 0)
         if time.monotonic() - self.last_game_check > 2:
             self.last_game_check = time.monotonic()
             if not find_games():

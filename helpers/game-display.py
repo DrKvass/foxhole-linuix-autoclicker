@@ -3,6 +3,8 @@
 import os
 from pathlib import Path
 import sys
+import subprocess
+from display_bridge import DisplayBridge
 from game_process import find_games, process_environment
 
 
@@ -63,9 +65,15 @@ def main():
         env.update(game_environment(game))
     except RuntimeError as exc:
         sys.exit(str(exc))
-    print(f'Using {game["label"]}; prefix {game["prefix"]}', flush=True)
-    os.execvpe(sys.argv[3], sys.argv[3:], env)
+    try:
+        with DisplayBridge(env['DISPLAY'], Path('/proc') / str(game['pid']) / 'root') as bridge:
+            env['DISPLAY'] = bridge.display
+            print(f'Using {game["label"]}; worker display {bridge.display}; prefix {game["prefix"]}', flush=True)
+            # Keep the socket alias alive until Protontricks and its worker exit.
+            return subprocess.call(sys.argv[3:], env=env)
+    except (OSError, RuntimeError) as exc:
+        sys.exit(f'Cannot connect the clicker: {exc}')
 
 
 if __name__ == '__main__':
-    main()
+    sys.exit(main())

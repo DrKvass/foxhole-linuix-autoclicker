@@ -28,6 +28,9 @@ if (!RegExMatch(Interval, "^\d+$") || Interval < 1 || Interval > 60000)
 IniRead, DisplayCPS, %Prefs%, Settings, DisplayCPS, 0
 IniRead, RememberPoint, %Prefs%, Settings, Remember, 0
 IniRead, ShiftClick, %Prefs%, Settings, ShiftClick, 0
+IniRead, AltClick, %Prefs%, Settings, AltClick, 0
+if (AltClick)
+    ShiftClick := false
 IniRead, SavedX, %Prefs%, Point, X, -1
 IniRead, SavedY, %Prefs%, Point, Y, -1
 TargetHwnd := 0
@@ -57,6 +60,16 @@ return
 !Backspace::
 ToggleAction()
 ; Avoid key-repeat toggling repeatedly while Backspace is held.
+Critical, Off
+KeyWait, Backspace
+return
+#If
+
+; This shortcut belongs to each game's own input/display session. Unlike the
+; desktop controller shortcut, it follows physical focus, not the dropdown.
+#If WinActive("ahk_exe " AllowedExe)
++Backspace::
+ToggleFocused()
 Critical, Off
 KeyWait, Backspace
 return
@@ -123,7 +136,7 @@ LastCommand := command
 lines := StrSplit(command, "`n", "`r")
 verb := Trim(lines[1])
 ; Native controller includes interval and point preferences; shell helpers need only a verb.
-if (verb = "RUN" || verb = "SELECT" || verb = "CONFIG" || verb = "TOGGLE") {
+if (verb = "RUN" || verb = "SELECT" || verb = "CONFIG" || verb = "TOGGLE" || verb = "CANCEL") {
     if (lines.Length() >= 5) {
         value := Trim(lines[3])
         if (!RegExMatch(value, "^\d+$") || value < 1 || value > 60000) {
@@ -135,6 +148,9 @@ if (verb = "RUN" || verb = "SELECT" || verb = "CONFIG" || verb = "TOGGLE") {
         ReusePoint := (Trim(lines[5]) = "1")
         if (lines.Length() >= 6)
             ShiftClick := (Trim(lines[6]) = "1")
+        AltClick := (lines.Length() >= 8 && Trim(lines[8]) = "1")
+        if (AltClick)
+            ShiftClick := false
         if (lines.Length() >= 7)
             DisplayCPS := (Trim(lines[7]) = "1")
         SaveSettings()
@@ -180,9 +196,9 @@ if (minimized = -1) {
     return
 }
 try {
-    if (ShiftClick) {
-        if (!ShiftLeftClick(TargetHwnd, ClickX, ClickY))
-            PauseClicking("Shift + click could not be sent. Reselect the target.")
+    if (ShiftClick || AltClick) {
+        if (!ModifiedLeftClick(TargetHwnd, ClickX, ClickY, AltClick))
+            PauseClicking("Modified click could not be sent. Reselect the target.")
     } else {
         ControlClick, x%ClickX% y%ClickY%, ahk_id %TargetHwnd%,, Left, 1, NA Pos
         if (ErrorLevel)
@@ -231,7 +247,7 @@ StartClicking() {
     }
     Running := true
     SetTimer, ClickTick, %Interval%
-    SetStatus((ShiftClick ? "Shift + left click" : "Left click") (DisplayCPS ? " at " Round(1000 / Interval, 3) " clicks/s" : " every " Interval " ms") " (" ClickX ", " ClickY ").")
+    SetStatus((AltClick ? "Alt + left click" : ShiftClick ? "Shift + left click" : "Left click") (DisplayCPS ? " at " Round(1000 / Interval, 3) " clicks/s" : " every " Interval " ms") " (" ClickX ", " ClickY ").")
 }
 PauseClicking(message) {
     global Running
@@ -266,7 +282,8 @@ SetStatus(message) {
 WriteStatus() {
     global
     Critical
-    text := "exited=" (WorkerExited ? 1 : 0) "`nrunning=" (Running ? 1 : 0) "`nselecting=" (Selecting ? 1 : 0) "`nmessage=" StatusMessage "`n"
+    ready := !WorkerExited && TargetValid()
+    text := "exited=" (WorkerExited ? 1 : 0) "`nrunning=" (Running ? 1 : 0) "`nselecting=" (Selecting ? 1 : 0) "`ntarget=" (ready ? 1 : 0) "`nx=" (ready ? ClickX : "") "`ny=" (ready ? ClickY : "") "`nmessage=" StatusMessage "`n"
     tmp := StatusFile ".tmp"
     f := FileOpen(tmp, "w", "UTF-8-RAW")
     if (IsObject(f)) {
@@ -279,6 +296,7 @@ SaveSettings() {
     global
     IniWrite, %DisplayCPS%, %Prefs%, Settings, DisplayCPS
     IniWrite, %ShiftClick%, %Prefs%, Settings, ShiftClick
+    IniWrite, %AltClick%, %Prefs%, Settings, AltClick
     IniWrite, %Interval%, %Prefs%, Settings, Interval
     IniWrite, %RememberPoint%, %Prefs%, Settings, Remember
     if (RememberPoint && TargetHwnd) {
@@ -292,20 +310,27 @@ SaveSettings() {
 }
 
 ; Send the complete modified click only to the selected HWND. No global Send
-; or keyboard injection: native desktop typing is not given a synthetic Shift.
+; or keyboard injection: native desktop typing is not given a modifier.
 ; Some games query hardware modifier state instead and may ignore this mode.
-ShiftLeftClick(hwnd, x, y) {
+ModifiedLeftClick(hwnd, x, y, alt := false) {
     pos := (x & 0xFFFF) | ((y & 0xFFFF) << 16)
-    if (!PostTarget(hwnd, 0x100, 0x10, 0x002A0001)) ; WM_KEYDOWN, VK_SHIFT
+    key := alt ? 0x12 : 0x10 ; VK_MENU / VK_SHIFT
+    downMessage := alt ? 0x104 : 0x100 ; WM_SYSKEYDOWN / WM_KEYDOWN
+    upMessage := alt ? 0x105 : 0x101
+    downFlags := alt ? 0x20380001 : 0x002A0001
+    upFlags := alt ? 0xE0380001 : 0xC02A0001
+    ; WM_LBUTTONDOWN has MK_SHIFT but no MK_ALT flag. Alt uses system-key messages.
+    mouseFlags := alt ? 0 : 4
+    if (!PostTarget(hwnd, downMessage, key, downFlags))
         return false
     downOK := false
     upOK := false
     shiftUpOK := false
     try {
-        downOK := PostTarget(hwnd, 0x201, 0x0005, pos) ; LMB down + MK_SHIFT
+        downOK := PostTarget(hwnd, 0x201, mouseFlags | 1, pos)
     } finally {
-        upOK := PostTarget(hwnd, 0x202, 0x0004, pos)   ; LMB up, Shift still held
-        shiftUpOK := PostTarget(hwnd, 0x101, 0x10, 0xC02A0001)
+        upOK := PostTarget(hwnd, 0x202, mouseFlags, pos)
+        shiftUpOK := PostTarget(hwnd, upMessage, key, upFlags)
     }
     return downOK && upOK && shiftUpOK
 }
@@ -334,6 +359,15 @@ ToggleAction() {
         return
     }
     PauseClicking("Paused by Alt+Backspace. Target retained.")
+}
+ToggleFocused() {
+    global
+    if (Selecting || !GameAlive() || !TargetValid() || !WinActive("ahk_id " TargetHwnd))
+        return
+    if (Running)
+        PauseClicking("Paused by Shift+Backspace. Target retained.")
+    else
+        StartClicking()
 }
 BeginSelection() {
     global
